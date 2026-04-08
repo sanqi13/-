@@ -1,0 +1,248 @@
+CREATE OR REPLACE PROCEDURE STK.p_generate_tick_at_time AS
+  v_trade_date VARCHAR2(8) := TO_CHAR(SYSDATE, 'yyyymmdd');
+  v_trade_time VARCHAR2(10) := TO_CHAR(SYSDATE, 'HH24:MI:SS');
+  v_weekday    NUMBER := TO_CHAR(SYSDATE, 'D'); -- 注意：周日=1，周六=7（取决于NLS设置）
+  v_hh24       NUMBER := TO_NUMBER(TO_CHAR(SYSDATE, 'HH24'));
+  v_mi         NUMBER := TO_NUMBER(TO_CHAR(SYSDATE, 'MI'));
+  v_cur_minute NUMBER := v_hh24 * 60 + v_mi;
+  -- 交易时段边界（分钟）
+  v_start_morning   NUMBER := 9 * 60 + 15; -- 9:15 开始（集合竞价从9:15开始，但只生成9:25一次）
+  v_end_morning     NUMBER := 11 * 60 + 30; -- 11:30
+  v_start_afternoon NUMBER := 13 * 60; -- 13:00
+  v_end_afternoon   NUMBER := 15 * 60; -- 15:00
+  -- 集合竞价时间点
+  v_collection_time VARCHAR2(10) := '09:25:00';
+  -- 股票状态集合
+  TYPE stock_status_tab IS TABLE OF stk.t_stock_status%ROWTYPE INDEX BY PLS_INTEGER;
+  v_stocks stock_status_tab;
+  -- 批量插入数组
+  TYPE tick_rec IS RECORD(
+    trade_date  VARCHAR2(8),
+    stk_code    VARCHAR2(20),
+    market      VARCHAR2(10),
+    trade_hour  VARCHAR2(2),
+    trade_time  VARCHAR2(10),
+    price       NUMBER(12, 4),
+    deal_amount NUMBER(18, 2),
+    deal_quota  NUMBER(18, 2),
+    max_price   NUMBER(12, 4),
+    min_price   NUMBER(12, 4)
+    
+    );
+  TYPE tick_tab IS TABLE OF tick_rec INDEX BY PLS_INTEGER;
+  v_ticks       tick_tab;
+  v_hour        VARCHAR2(2) := SUBSTR(v_trade_time, 1, 2);
+  v_idx         PLS_INTEGER := 0;
+  v_volatility  NUMBER(5, 4);
+  v_low         NUMBER(12, 4);
+  v_high        NUMBER(12, 4);
+  v_new_price   NUMBER(12, 4);
+  v_volume      NUMBER(10);
+  v_amount      NUMBER(18, 2);
+  v_count       number;
+  v_error_code  integer default 0;
+  v_error_msg   varchar2(2000) default '执行成功';
+  v_object_name varchar2(30) default 'p_generate_tick_at_time';
+BEGIN
+  -- 1. 周末判断（周六=7, 周日=1，根据你的NLS设置调整）
+  IF v_weekday IN (1, 7) THEN
+    RETURN;
+  END IF;
+
+  -- 2. 判断当前时间是否在交易时段内（含集合竞价）
+  --   集合竞价只生成 09:25:00 这一秒
+  IF v_trade_time = v_collection_time THEN
+    -- 生成集合竞价行情（基于昨收价，价格取昨收或微小波动，可自定义）
+    -- 这里简单地将价格设为昨收价（可稍加随机）
+    BEGIN
+      SELECT * BULK COLLECT
+        INTO v_stocks
+        FROM stk.t_stock_status
+       WHERE trade_date = v_trade_date
+         and (stock_code <> '000001' or market <> '01');
+      IF v_stocks.COUNT = 0 THEN
+        -- 如果没有状态，尝试初始化（防御）
+        stk.p_init_daily_status();
+        SELECT * BULK COLLECT
+          INTO v_stocks
+          FROM stk.t_stock_status
+         WHERE trade_date = v_trade_date
+           and (stock_code <> '000001' or market <> '01');
+      END IF;
+      FOR i IN 1 .. v_stocks.COUNT LOOP
+        -- 集合竞价价格：取昨收价，可加微小随机（不超过0.1%）
+        v_new_price := v_stocks(i)
+                       .yes_close * (1 + (DBMS_RANDOM.VALUE - 0.5) * 0.002);
+        -- 限制涨跌停（集合竞价也遵守）
+        CASE v_stocks(i).board_type
+          WHEN '01' THEN
+            v_low  := v_stocks(i).yes_close * 0.9;
+            v_high := v_stocks(i).yes_close * 1.1;
+          WHEN '02' THEN
+            v_low  := v_stocks(i).yes_close * 0.8;
+            v_high := v_stocks(i).yes_close * 1.2;
+          WHEN '03' THEN
+            v_low  := v_stocks(i).yes_close * 0.8;
+            v_high := v_stocks(i).yes_close * 1.2;
+          WHEN '04' THEN
+            v_low  := v_stocks(i).yes_close * 0.7;
+            v_high := v_stocks(i).yes_close * 1.3;
+          ELSE
+            v_low  := v_stocks(i).yes_close * 0.9;
+            v_high := v_stocks(i).yes_close * 1.1;
+        END CASE;
+        v_new_price := GREATEST(v_low, LEAST(v_high, v_new_price));
+        v_new_price := ROUND(v_new_price, 4);
+        -- 更新状态表中的当前价格、最高最低（集合竞价的价格作为开盘价）
+        v_stocks(i).cur_price := v_new_price;
+        v_stocks(i).max_price := v_new_price;
+        v_stocks(i).min_price := v_new_price;
+        v_stocks(i).open_price := v_new_price;
+        -- 组装插入数据
+        v_idx := v_idx + 1;
+        v_ticks(v_idx).stk_code := v_stocks(i).stock_code;
+        v_ticks(v_idx).market := v_stocks(i).market;
+        v_ticks(v_idx).trade_hour := v_hour;
+        v_ticks(v_idx).trade_time := v_trade_time;
+        v_ticks(v_idx).price := v_new_price;
+        v_ticks(v_idx).max_price := v_new_price;
+        v_ticks(v_idx).min_price := v_new_price;
+        v_ticks(v_idx).trade_date := v_trade_date;
+        v_ticks(v_idx).deal_amount := ROUND(DBMS_RANDOM.VALUE(100, 50000));
+        v_ticks(v_idx).deal_quota := ROUND(v_new_price * v_ticks(v_idx)
+                                           .deal_amount,
+                                           2);
+      END LOOP;
+      -- 批量插入
+      FORALL j IN 1 .. v_ticks.COUNT
+        INSERT /*+ APPEND */
+        INTO stk.t_stock_price_time
+        VALUES v_ticks
+          (j);
+      -- 更新状态表
+      FORALL i IN 1 .. v_stocks.COUNT
+        UPDATE stk.t_stock_status
+           SET cur_price  = v_stocks(i).cur_price,
+               max_price  = v_stocks(i).max_price,
+               min_price  = v_stocks(i).min_price,
+               open_price = v_stocks(i).open_price
+         WHERE trade_date = v_trade_date
+           AND stock_code = v_stocks(i).stock_code
+           and market = v_stocks(i).market;
+      COMMIT;
+    END;
+    RETURN;
+  END IF;
+
+  -- 连续竞价时段（09:30:00 – 11:30:00 或 13:00:00 – 15:00:00）
+  IF (v_cur_minute BETWEEN v_start_morning AND v_end_morning AND
+     v_hh24 >= 9) OR
+     (v_cur_minute BETWEEN v_start_afternoon AND v_end_afternoon) THEN
+    -- 注意：排除 9:15-9:25 区间（已经单独处理）
+    IF (v_trade_time BETWEEN '09:30:00' AND '11:30:00') OR
+       (v_trade_time BETWEEN '13:00:00' AND '15:00:00') THEN
+      -- 加载当前股票状态
+      SELECT * BULK COLLECT
+        INTO v_stocks
+        FROM stk.t_stock_status
+       WHERE trade_date = v_trade_date
+         and (stock_code <> '000001' or market <> '01');
+      IF v_stocks.COUNT = 0 THEN
+        stk.p_init_daily_status();
+        SELECT * BULK COLLECT
+          INTO v_stocks
+          FROM stk.t_stock_status
+         WHERE trade_date = v_trade_date
+           and (stock_code <> '000001' or market <> '01');
+      END IF;
+    
+      -- 生成当前秒的价格
+      FOR i IN 1 .. v_stocks.COUNT LOOP
+        -- 涨跌幅范围
+        CASE v_stocks(i).board_type
+          WHEN '01' THEN
+            v_low        := v_stocks(i).yes_close * 0.9;
+            v_high       := v_stocks(i).yes_close * 1.1;
+            v_volatility := 0.002;
+          WHEN '02' THEN
+            v_low        := v_stocks(i).yes_close * 0.8;
+            v_high       := v_stocks(i).yes_close * 1.2;
+            v_volatility := 0.003;
+          WHEN '03' THEN
+            v_low        := v_stocks(i).yes_close * 0.8;
+            v_high       := v_stocks(i).yes_close * 1.2;
+            v_volatility := 0.003;
+          WHEN '04' THEN
+            v_low        := v_stocks(i).yes_close * 0.7;
+            v_high       := v_stocks(i).yes_close * 1.3;
+            v_volatility := 0.004;
+          ELSE
+            v_low        := v_stocks(i).yes_close * 0.9;
+            v_high       := v_stocks(i).yes_close * 1.1;
+            v_volatility := 0.002;
+        END CASE;
+        -- 随机游走
+        v_new_price := v_stocks(i)
+                       .cur_price *
+                        (1 + v_volatility * (DBMS_RANDOM.VALUE - 0.5) * 2);
+        v_new_price := GREATEST(v_low, LEAST(v_high, v_new_price));
+        v_new_price := ROUND(v_new_price, 4);
+        -- 更新最高最低
+        IF v_new_price > v_stocks(i).max_price THEN
+          v_stocks(i).max_price := v_new_price;
+        END IF;
+        IF v_new_price < v_stocks(i).min_price THEN
+          v_stocks(i).min_price := v_new_price;
+        END IF;
+        v_stocks(i).cur_price := v_new_price;
+        -- 组装插入记录
+        v_idx := v_idx + 1;
+        v_ticks(v_idx).stk_code := v_stocks(i).stock_code;
+        v_ticks(v_idx).market := v_stocks(i).market;
+        v_ticks(v_idx).trade_hour := v_hour;
+        v_ticks(v_idx).trade_time := v_trade_time;
+        v_ticks(v_idx).price := v_new_price;
+        v_ticks(v_idx).max_price := v_stocks(i).max_price;
+        v_ticks(v_idx).min_price := v_stocks(i).min_price;
+        v_ticks(v_idx).trade_date := v_trade_date;
+        v_ticks(v_idx).deal_amount := ROUND(DBMS_RANDOM.VALUE(100, 50000));
+        v_ticks(v_idx).deal_quota := ROUND(v_new_price * v_ticks(v_idx)
+                                           .deal_amount,
+                                           2);
+      END LOOP;
+    
+      -- 批量插入
+      FORALL j IN 1 .. v_ticks.COUNT
+        INSERT /*+ APPEND */
+        INTO stk.t_stock_price_time
+        VALUES v_ticks
+          (j);
+    
+      -- 批量更新状态表（修正 market 字段）
+      FORALL i IN 1 .. v_stocks.COUNT
+        UPDATE stk.t_stock_status
+           SET cur_price = v_stocks(i).cur_price,
+               max_price = v_stocks(i).max_price,
+               min_price = v_stocks(i).min_price
+         WHERE trade_date = v_trade_date
+           AND stock_code = v_stocks(i).stock_code
+           AND market = v_stocks(i).market;
+    
+      COMMIT;
+    END IF;
+  END IF;
+
+  stk.p_generate_index_tick(v_trade_date,
+                            v_trade_time,
+                            v_error_code,
+                            v_error_msg);
+
+EXCEPTION
+  WHEN OTHERS THEN
+    ROLLBACK;
+    -- 可选：记录错误日志
+    v_error_code := SQLCODE;
+    v_error_msg  := SQLERRM || ' (错误代码: ' || SQLCODE || ')';
+    stk.p_error_log(v_object_name, v_error_msg);
+  
+END;
