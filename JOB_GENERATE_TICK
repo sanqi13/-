@@ -1,0 +1,11 @@
+BEGIN
+    DBMS_SCHEDULER.CREATE_JOB (
+        job_name        => 'STK.JOB_GENERATE_TICK',
+        job_type        => 'STORED_PROCEDURE',
+        job_action      => 'STK.P_GENERATE_TICK_AT_TIME',
+        start_date      => SYSTIMESTAMP,
+        repeat_interval => 'FREQ=SECONDLY; INTERVAL=1',
+        enabled         => TRUE,
+        comments        => '每秒生成当前时刻的股票行情数据'
+    );
+END;
